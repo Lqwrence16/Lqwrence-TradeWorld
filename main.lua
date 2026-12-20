@@ -791,33 +791,86 @@ end
 --// ============================================
 --// LIBRARY
 --// ============================================
+local function PatchLibrarySource(src)
+	if type(src) ~= "string" then
+		error("[LRX] UI library source is not a string")
+	end
+
+	-- Some executors expose a broken/incompatible cloneref implementation.
+	-- This UI library only uses cloneref to wrap Roblox services, so returning
+	-- the original Instance is a safe compatibility fallback.
+	local old = "local cloneref = (cloneref or clonereference or function(instance: any)\n\treturn instance\nend)"
+	local replacement = "local cloneref = function(instance)\n\treturn instance\nend"
+	local first, last = string.find(src, old, 1, true)
+	if first then
+		src = string.sub(src, 1, first - 1) .. replacement .. string.sub(src, last + 1)
+	elseif not string.find(src, "local cloneref = function(instance)", 1, true) then
+		error("[LRX] Could not apply cloneref compatibility patch to UI library")
+	end
+
+	return src
+end
+
+local function CompileLibrary(src)
+	local patched = PatchLibrarySource(src)
+	local chunk, compileError = loadstring(patched)
+	if not chunk then
+		return nil, compileError
+	end
+	local ok, result = pcall(chunk)
+	if not ok then
+		return nil, result
+	end
+	if type(result) ~= "table" then
+		return nil, "UI library did not return a table"
+	end
+	return result, nil, patched
+end
+
 local function loadLibrary()
 	if getgenv().Library and typeof(getgenv().Library) == "table" and not getgenv().Library.Unloaded then
 		return getgenv().Library
 	end
+
+	-- Try the saved copy first, but patch it before executing.
 	if isfile and isfile("LRX/LRXUI.lua") then
-		local lib = loadstring(readfile("LRX/LRXUI.lua"))()
-		getgenv().Library = lib
-		return lib
+		local readOK, cached = pcall(readfile, "LRX/LRXUI.lua")
+		if readOK and type(cached) == "string" then
+			local lib, err, patched = CompileLibrary(cached)
+			if lib then
+				getgenv().Library = lib
+				if writefile then pcall(writefile, "LRX/LRXUI.lua", patched) end
+				return lib
+			end
+			warn("[LRX] Cached UI library failed; downloading a fresh copy: " .. tostring(err))
+		end
 	end
+
 	if not game or not game.HttpGet then
 		error("[LRX] HttpGet unavailable")
 	end
+
 	local ok, src = pcall(
 		game.HttpGet,
 		game,
 		"https://raw.githubusercontent.com/Lqwrence16/Lqwrence-TradeWorld/refs/heads/main/library.lua"
 	)
-	if not ok or not src or #src < 1000 then
-		error("[LRX] Download failed")
+	if not ok or type(src) ~= "string" or #src < 1000 then
+		error("[LRX] UI library download failed: " .. tostring(src))
 	end
-	if makefolder and not isfolder("LRX") then
-		makefolder("LRX")
+
+	local lib, err, patched = CompileLibrary(src)
+	if not lib then
+		error("[LRX] UI library failed to load: " .. tostring(err))
+	end
+
+	if makefolder and (not isfolder or not isfolder("LRX")) then
+		pcall(makefolder, "LRX")
 	end
 	if writefile then
-		writefile("LRX/LRXUI.lua", src)
+		pcall(writefile, "LRX/LRXUI.lua", patched)
 	end
-	local lib = loadstring(src)()
+
 	getgenv().Library = lib
 	return lib
 end
